@@ -2,7 +2,6 @@
   buyCard,
   canBuyCard,
   discardToken,
-  getCurrentPlayer,
   getPaymentOptions,
   getPermanentCounts,
   reserveBlindCard,
@@ -11,32 +10,32 @@
   takeSame,
   totalTokens,
 } from './game.js';
-import { RESERVE_LIMIT, TASK_TYPES, TOKEN_LIMIT, TOKEN_TYPES, WINNING_HAPPINESS } from './data.js';
+import { TOKEN_SUPPLY_BY_PLAYERS, RESERVE_LIMIT, TASK_TYPES, TOKEN_LIMIT, TOKEN_TYPES, WINNING_HAPPINESS } from './data.js';
 
 export const AI_LEVELS = {
   haiku: {
     id: 'haiku',
     name: 'haiku',
     label: '初级 AI · haiku',
-    description: '场上有什么拿什么，不会预留，不会观察对手。',
+    description: '瞄准一张容易到手的牌，不预留。',
   },
   sonnet: {
     id: 'sonnet',
     name: 'sonnet',
     label: '中级 AI · sonnet',
-    description: '会预留关键牌，但不观察对手。',
+    description: '规划永久折扣和得分牌，用预留补万能卡。',
   },
   opus: {
     id: 'opus',
     name: 'opus',
     label: '高级 AI · opus',
-    description: '会预留，也会观察对手，但仍偏局部最优。',
+    description: '观察对手可购买的牌，拦截冲线并安排下一手。',
   },
   fable: {
     id: 'fable',
     name: 'fable',
     label: '顶级 AI · fable',
-    description: '解锁完整策略；当前使用训练型价值函数风格的搜索策略。',
+    description: '评估机遇优势、备选路线和对手的终局威胁。',
   },
 };
 
@@ -72,10 +71,6 @@ export function hydrateAIPlayers(game, aiSeats = []) {
   return game;
 }
 
-function levelKey(level) {
-  return Number(level) === 1 ? 'level1' : 'level2';
-}
-
 function allVisibleCards(game) {
   return [
     ...game.market.level2.map((card) => ({ card, source: 'market', level: 2 })),
@@ -85,21 +80,6 @@ function allVisibleCards(game) {
 
 function ownReservedCards(player) {
   return (player.reservedCards || []).map((card) => ({ card, source: 'reserved', level: card.level || 1 }));
-}
-
-function actionPriority(type) {
-  return {
-    buyCard: 0,
-    reserveMarket: 1,
-    reserveBlind: 2,
-    takeSame: 3,
-    takeDifferent: 4,
-    discardToken: 5,
-  }[type] ?? 99;
-}
-
-function cloneGame(game) {
-  return JSON.parse(JSON.stringify(game));
 }
 
 function safeApply(game, action, rng = Math.random) {
@@ -130,248 +110,6 @@ function safeApply(game, action, rng = Math.random) {
   }
 }
 
-function costTotal(card) {
-  if (card.flexCost?.amount) return card.flexCost.amount;
-  return TASK_TYPES.reduce((sum, type) => sum + (card.cost?.[type] || 0), 0);
-}
-
-
-function tokenLoad(player) {
-  return totalTokens(player.tokens || {});
-}
-
-function tokenPressure(player) {
-  // Starts nudging decisions at 8 task cards, and becomes strong at/above the 10-card limit.
-  return Math.max(0, tokenLoad(player) - (TOKEN_LIMIT - 3));
-}
-
-function isNearTokenLimit(player) {
-  return tokenLoad(player) >= TOKEN_LIMIT - 1;
-}
-
-function reserveSlotsUsed(player) {
-  return player.reservedCards?.length || 0;
-}
-
-function reserveCapacityPressure(player) {
-  const used = reserveSlotsUsed(player);
-  if (used <= 0) return 0;
-  return used * used * 18 + (used >= RESERVE_LIMIT - 1 ? 38 : 0);
-}
-
-function projectedTokenLoad(game, player, action) {
-  const current = tokenLoad(player);
-  if (action.type === 'takeSame') return current + 2;
-  if (action.type === 'takeDifferent') return current + (action.tokenTypes?.length || action.payload?.types?.length || 0);
-  if ((action.type === 'reserveMarket' || action.type === 'reserveBlind') && game.supply.wild > 0) return current + 1;
-  if (action.type === 'buyCard') return Math.max(0, current - costTotal(action.card));
-  return current;
-}
-
-function tokenOverflowPenalty(game, player, action, multiplier = 55) {
-  return Math.max(0, projectedTokenLoad(game, player, action) - TOKEN_LIMIT) * multiplier;
-}
-
-function playerAfterTokenAction(player, action) {
-  const next = { ...player, tokens: { ...(player.tokens || {}) } };
-  if (action.type === 'takeSame') next.tokens[action.payload.tokenType] = (next.tokens[action.payload.tokenType] || 0) + 2;
-  if (action.type === 'takeDifferent') {
-    for (const type of action.payload.types || []) next.tokens[type] = (next.tokens[type] || 0) + 1;
-  }
-  return next;
-}
-
-function tokenActionImprovement(player, card, action) {
-  if (action.type !== 'takeSame' && action.type !== 'takeDifferent') return 0;
-  return missingCost(player, card) - missingCost(playerAfterTokenAction(player, action), card);
-}
-
-function happinessNeeded(player) {
-  return Math.max(0, WINNING_HAPPINESS - (player.happiness || 0));
-}
-
-function isEndgamePlanner(level, player) {
-  return (level === 'opus' || level === 'fable') && (player.happiness || 0) >= WINNING_HAPPINESS - 7;
-}
-
-function cardTurnsAway(player, card) {
-  const missing = missingCost(player, card);
-  if (canBuyCard(player, card)) return 0;
-  // A turn can normally add up to 3 useful task cards. Reserve actions are still one turn,
-  // but for visible market cards this is a good local estimate of the fastest scoring route.
-  return Math.ceil(missing / 3);
-}
-
-function canTriggerWin(player, card) {
-  return (card.happiness || 0) >= happinessNeeded(player);
-}
-
-function findFastestLevelTwoWinPlan(game, player, playerIndex, level, tokenActions) {
-  if (!isEndgamePlanner(level, player)) return null;
-  const targets = [...allVisibleCards(game), ...ownReservedCards(player)]
-    .filter(({ card, level: cardLevel }) => cardLevel === 2 && canTriggerWin(player, card))
-    .map((item) => ({
-      ...item,
-      distance: missingCost(player, item.card),
-      threat: item.source === 'market' ? opponentThreat(game, playerIndex, item.card) : 0,
-      value: endgameCardPriority(player, item.card, level),
-    }))
-    .filter((item) => item.distance > 0 && item.distance <= 3 && item.threat < 12)
-    .sort((a, b) => a.distance - b.distance || b.value - a.value);
-
-  for (const target of targets) {
-    const actions = tokenActions
-      .map((action) => ({
-        action: {
-          ...action,
-          endgamePlanBonus: 900 + Math.max(0, target.value) * 0.75 + (3 - target.distance) * 80,
-          endgameTargetId: target.card.instanceId,
-        },
-        improvement: tokenActionImprovement(player, target.card, action),
-        score: action.tokenScore || 0,
-      }))
-      .filter((item) => item.improvement > 0)
-      .sort((a, b) => b.improvement - a.improvement || b.score - a.score)
-      .map((item) => item.action);
-    if (actions.length) return { target, actions };
-  }
-  return null;
-}
-
-function endgameCardPriority(player, card, profile = 'opus') {
-  const points = card.happiness || 0;
-  if (points <= 0) return 0;
-  const needed = happinessNeeded(player);
-  const turnsAway = cardTurnsAway(player, card);
-  const cardLevel = Number(card.level) || 1;
-  let score = 0;
-  if (points >= needed) score += 620 - turnsAway * 130;
-  else score += points * 36 - turnsAway * 45;
-  if (cardLevel === 2) score += 70 + Math.max(0, (player.happiness || 0) - 8) * 9 + points * 18;
-  if (turnsAway <= 1) score += 75;
-  if (profile === 'fable' && points >= needed) score += 95;
-  return score;
-}
-
-function missingCost(player, card) {
-  const permanent = getPermanentCounts(player);
-  if (card.flexCost?.type === 'abc-total') {
-    const discount = permanent.a + permanent.b + permanent.c;
-    const needed = Math.max(0, card.flexCost.amount - discount);
-    const held = (player.tokens.a || 0) + (player.tokens.b || 0) + (player.tokens.c || 0) + (player.tokens.wild || 0);
-    return Math.max(0, needed - held);
-  }
-  if (card.flexCost?.type === 'same-kind') {
-    let best = Infinity;
-    for (const type of TASK_TYPES) {
-      const needed = Math.max(0, card.flexCost.amount - (permanent[type] || 0));
-      const held = (player.tokens[type] || 0) + (player.tokens.wild || 0);
-      best = Math.min(best, Math.max(0, needed - held));
-    }
-    return Number.isFinite(best) ? best : 0;
-  }
-  let missing = 0;
-  for (const type of TASK_TYPES) {
-    const needed = Math.max(0, (card.cost?.[type] || 0) - (permanent[type] || 0));
-    missing += Math.max(0, needed - (player.tokens[type] || 0));
-  }
-  return Math.max(0, missing - (player.tokens.wild || 0));
-}
-
-function cardValue(player, card, level = card.level || 1, profile = 'balanced') {
-  const permanent = getPermanentCounts(player);
-  const attrNeed = card.attribute ? Math.max(0, 3 - (permanent[card.attribute] || 0)) : 0;
-  const endgame = isEndgamePlanner(profile, player);
-  const happiness = card.happiness || 0;
-  const points = happiness * (profile === 'fable' ? (endgame ? 22 : 15) : endgame ? 18 : 11);
-  const discount = card.attribute ? 5 + attrNeed * (endgame && level === 1 ? 0.55 : 1.4) : 0;
-  const cheap = Math.max(0, 8 - costTotal(card)) * (level === 1 ? (endgame ? 0.25 : 0.8) : 0.35);
-  const distance = missingCost(player, card);
-  const near = Math.max(0, 7 - distance) * (profile === 'fable' ? (endgame ? 2.8 : 1.7) : endgame ? 2.0 : 1.1);
-  const levelBias = level === 2 ? (profile === 'haiku' ? 0 : endgame ? 32 + happiness * 9 : 2.2) : endgame && happiness === 0 ? -6 : 1.2;
-  const winPlan = endgame ? endgameCardPriority(player, card, profile) : 0;
-  return points + discount + cheap + near + levelBias + winPlan - distance * (endgame ? 2.6 : 1.8);
-}
-
-function desiredTokenWeights(game, player, profile = 'balanced') {
-  const weights = Object.fromEntries(TASK_TYPES.map((type) => [type, 1]));
-  const candidates = [...allVisibleCards(game), ...ownReservedCards(player)];
-  const sorted = candidates
-    .map((item) => ({ ...item, distance: missingCost(player, item.card), value: cardValue(player, item.card, item.level, profile) }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, isEndgamePlanner(profile, player) ? 7 : profile === 'haiku' ? 2 : 5);
-
-  for (const { card, distance, value } of sorted) {
-    const multiplier = Math.max(0.5, value / 10) * (distance <= 3 ? 1.7 : 1);
-    if (card.flexCost?.type === 'abc-total') {
-      for (const type of ['a', 'b', 'c']) weights[type] += multiplier;
-    } else if (card.flexCost?.type === 'same-kind') {
-      const bestType = TASK_TYPES
-        .map((type) => ({ type, need: Math.max(0, card.flexCost.amount - (getPermanentCounts(player)[type] || 0) - (player.tokens[type] || 0)) }))
-        .sort((x, y) => x.need - y.need)[0]?.type;
-      if (bestType) weights[bestType] += multiplier * 1.5;
-    } else {
-      for (const type of TASK_TYPES) {
-        const need = Math.max(0, (card.cost?.[type] || 0) - (getPermanentCounts(player)[type] || 0) - (player.tokens[type] || 0));
-        if (need > 0) weights[type] += need * multiplier;
-      }
-    }
-  }
-  for (const type of TASK_TYPES) weights[type] += Math.max(0, 2 - (player.tokens[type] || 0)) * 0.25;
-  return weights;
-}
-
-function opponentThreat(game, currentIndex, card) {
-  let threat = 0;
-  for (let i = 0; i < game.players.length; i += 1) {
-    if (i === currentIndex) continue;
-    const opponent = game.players[i];
-    if (!opponent || opponent.active === false) continue;
-    const distance = missingCost(opponent, card);
-    const value = (card.happiness || 0) * 8 + (card.attribute ? 3 : 0);
-    if (canBuyCard(opponent, card)) threat += value + 8;
-    else if (distance <= 2) threat += Math.max(0, value - distance * 3);
-  }
-  return threat;
-}
-
-function enumerateBuyActions(game, player, includeReserved = true) {
-  return [...allVisibleCards(game), ...(includeReserved ? ownReservedCards(player) : [])]
-    .filter(({ card }) => canBuyCard(player, card))
-    .map(({ card, source, level }) => ({
-      type: 'buyCard',
-      payload: { instanceId: card.instanceId, optionIndex: 0 },
-      card,
-      source,
-      level,
-    }));
-}
-
-function enumerateReserveActions(game, player, includeBlind = true) {
-  if ((player.reservedCards?.length || 0) >= RESERVE_LIMIT) return [];
-  const actions = allVisibleCards(game)
-    .filter(({ card }) => card.attribute)
-    .map(({ card, level }) => ({ type: 'reserveMarket', payload: { level, instanceId: card.instanceId }, card, level }));
-  if (includeBlind) {
-    for (const level of [2, 1]) {
-      if (game.decks[levelKey(level)]?.some((card) => card.attribute)) actions.push({ type: 'reserveBlind', payload: { level }, level });
-    }
-  }
-  return actions;
-}
-
-function enumerateTokenActions(game, player, profile = 'balanced') {
-  const weights = desiredTokenWeights(game, player, profile);
-  const same = TASK_TYPES
-    .filter((type) => game.supply[type] >= 4)
-    .map((type) => ({ type: 'takeSame', payload: { tokenType: type }, tokenTypes: [type, type], tokenScore: weights[type] * 2 - Math.max(0, (player.tokens[type] || 0) - 2) * 0.4 }));
-  const available = TASK_TYPES.filter((type) => game.supply[type] > 0);
-  const required = Math.min(3, available.length);
-  const different = combinations(available, required)
-    .map((types) => ({ type: 'takeDifferent', payload: { types }, tokenTypes: types, tokenScore: types.reduce((sum, type) => sum + weights[type], 0) }));
-  return [...same, ...different].sort((a, b) => (b.tokenScore || 0) - (a.tokenScore || 0));
-}
-
 function combinations(items, size, start = 0, prefix = []) {
   if (prefix.length === size) return [prefix];
   const result = [];
@@ -381,207 +119,292 @@ function combinations(items, size, start = 0, prefix = []) {
   return result;
 }
 
-function enumerateDiscardActions(game, player) {
-  const weights = desiredTokenWeights(game, player, 'discard');
-  return TOKEN_TYPES
-    .filter((type) => (player.tokens[type] || 0) > 0)
-    .map((type) => ({
-      type: 'discardToken',
-      payload: { tokenType: type },
-      tokenScore: type === 'wild' ? 999 : weights[type],
-    }))
-    .sort((a, b) => a.tokenScore - b.tokenScore);
-}
-
-function evaluateGameForPlayer(game, playerIndex, profile = 'balanced') {
-  const player = game.players[playerIndex];
-  if (!player) return -Infinity;
-  const permanent = getPermanentCounts(player);
-  let score = (player.happiness || 0) * 100 + (player.ownedCards?.length || 0) * 2 - totalTokens(player.tokens) * 0.1;
-  if (player.happiness >= WINNING_HAPPINESS) score += 5000;
-  if (isEndgamePlanner(profile, player)) score += enumerateBuyActions(game, player, true).reduce((sum, action) => sum + endgameCardPriority(player, action.card, profile) * 0.35, 0);
-  for (const type of TASK_TYPES) score += (permanent[type] || 0) * 12 + (player.tokens[type] || 0) * 1.7;
-  score += (player.tokens.wild || 0) * 3.2;
-  for (const card of player.reservedCards || []) score += cardValue(player, card, card.level, profile) * 0.45;
-  const affordable = enumerateBuyActions(game, player, true);
-  score += affordable.reduce((sum, action) => sum + cardValue(player, action.card, action.level, profile) * 0.25, 0);
-
-  if (profile === 'fable') {
-    for (let i = 0; i < game.players.length; i += 1) {
-      if (i === playerIndex || game.players[i]?.active === false) continue;
-      score -= (game.players[i].happiness || 0) * 28;
-      score -= enumerateBuyActions(game, game.players[i], true).reduce((sum, action) => sum + (action.card.happiness || 0) * 6, 0);
-    }
-  }
-  return score;
-}
-
-function scoreAction(game, playerIndex, action, level) {
-  const player = game.players[playerIndex];
-  const profile = level;
-  if (action.type === 'discardToken') return -(action.tokenScore || 0);
-  const load = tokenLoad(player);
-  const pressure = tokenPressure(player);
-  const nearLimit = isNearTokenLimit(player);
-  const reservedCount = reserveSlotsUsed(player);
-  const reservePenalty = reserveCapacityPressure(player);
-  let score = 0;
-  if (action.type === 'buyCard') {
-    score += 1000 + cardValue(player, action.card, action.level, profile) * 12;
-    score += (action.card.happiness || 0) * (level === 'fable' ? 70 : 45);
-    if (isEndgamePlanner(level, player)) {
-      score += endgameCardPriority(player, action.card, level) * 1.6;
-      if (canTriggerWin(player, action.card)) score += 10000;
-      if (action.level === 2) score += 180 + (action.card.happiness || 0) * 35;
-    }
-    score += pressure * 125 + Math.max(0, load - TOKEN_LIMIT + 1) * 140;
-    score += Math.min(TOKEN_LIMIT, costTotal(action.card)) * (pressure > 0 ? 14 : 3);
-    if (action.source === 'reserved') score += 8 + reservedCount * 12;
-  } else if (action.type === 'reserveMarket') {
-    const distance = missingCost(player, action.card);
-    if (isEndgamePlanner(level, player) && action.level === 2 && (action.card.happiness || 0) > 0) {
-      score += endgameCardPriority(player, action.card, level) * 0.9 + 65;
-      if (canTriggerWin(player, action.card) && distance <= 3 && !nearLimit && opponentThreat(game, playerIndex, action.card) < 12) {
-        // If taking task cards can make the winning level-2 card affordable next turn,
-        // do not waste a turn reserving it unless it is about to be stolen or cards would overflow.
-        score -= 360;
+// Estimate collection time separately from the purchase turn. A pair is legal
+// only while four remain. A shortage must be covered by wilds or discounts.
+function distance(card, tokens, discounts, supply) {
+  let cost = 0, missing = 0, blocked = 0, longest = 0;
+  const flex = card.flexCost;
+  if (flex?.type === 'abc-total') {
+    cost = Math.max(0, flex.amount - discounts.a - discounts.b - discounts.c);
+    missing = Math.max(0, cost - tokens.a - tokens.b - tokens.c);
+    blocked = Math.max(0, missing - supply.a - supply.b - supply.c);
+  } else if (flex?.type === 'same-kind') {
+    let best = Infinity;
+    for (const type of TASK_TYPES) {
+      const need = Math.max(0, flex.amount - discounts[type]);
+      const gap = Math.max(0, need - tokens[type] - tokens.wild);
+      const shortage = Math.max(0, gap - supply[type]);
+      const score = gap + 1.5 * shortage;
+      if (score < best) {
+        best = score;
+        cost = need;
+        missing = gap + tokens.wild;
+        blocked = shortage + tokens.wild;
+        longest = gap;
       }
     }
-    score += 18 + cardValue(player, action.card, action.level, profile) * 2.4;
-    score += Math.max(0, 2 - distance) * 16;
-    if (level === 'opus' || level === 'fable') score += opponentThreat(game, playerIndex, action.card) * (level === 'fable' ? 0.45 : 0.28);
-    if (game.supply.wild > 0) score += pressure > 0 ? (nearLimit ? -4 : -18) : 5;
-    if (nearLimit) {
-      // When the hand is about to hit the 10-card cap, visible reserves are preferred over taking more cards.
-      score += 55 + pressure * 32 + Math.max(0, 6 - distance) * 9;
-      score -= tokenOverflowPenalty(game, player, action, 20);
-    }
-    score -= reservePenalty;
-    if (distance > 5) score -= (distance - 5) * 16;
-  } else if (action.type === 'reserveBlind') {
-    score += action.level === 2 ? 6 : 2;
-    if (game.supply.wild > 0) score += pressure > 0 ? -24 : 3;
-    score -= reservePenalty + 28;
-  } else if (action.type === 'takeSame' || action.type === 'takeDifferent') {
-    score += action.tokenScore || 0;
-    score += action.endgamePlanBonus || 0;
-    score -= pressure * (nearLimit ? 34 : action.type === 'takeDifferent' ? 18 : 12);
-    score -= tokenOverflowPenalty(game, player, action, 75);
-    if (isEndgamePlanner(level, player)) {
-      const chosen = action.tokenTypes || action.payload?.types || [action.payload?.tokenType].filter(Boolean);
-      const targets = [...allVisibleCards(game), ...ownReservedCards(player)]
-        .filter(({ card, level: cardLevel }) => cardLevel === 2 && (card.happiness || 0) > 0)
-        .map(({ card }) => ({ card, value: endgameCardPriority(player, card, level) }))
-        .sort((a, b) => b.value - a.value)
-        .slice(0, 3);
-      for (const { card, value } of targets) {
-        for (const type of chosen) {
-          if ((player.tokens[type] || 0) >= Math.max(0, (card.cost?.[type] || 0) - (getPermanentCounts(player)[type] || 0))) continue;
-          score += Math.max(0, value) * 0.05 + (card.level === 2 ? 12 : 0);
-        }
-      }
+  } else {
+    for (const type of TASK_TYPES) {
+      const need = Math.max(0, (card.cost[type] || 0) - discounts[type]);
+      const gap = Math.max(0, need - tokens[type]);
+      cost += need;
+      missing += gap;
+      blocked += Math.max(0, gap - supply[type]);
+      const pairs = Math.min(Math.floor(gap / 2), Math.max(0, Math.floor((supply[type] - 2) / 2)));
+      longest = Math.max(longest, gap - pairs);
     }
   }
+  const gap = Math.max(0, missing - tokens.wild);
+  const shortage = Math.max(0, blocked - tokens.wild);
+  const turns = Math.max(Math.ceil(gap / 3), flex ? longest : longest - tokens.wild);
+  return { gap, turns, shortage, excess: Math.max(0, cost - TOKEN_LIMIT) };
+}
 
-  if ((action.type === 'reserveMarket' || action.type === 'reserveBlind') && reservedCount >= RESERVE_LIMIT - 1) score -= 80;
-
-  if (level === 'fable') {
-    const sim = cloneGame(game);
-    safeApply(sim, action, () => 0.42);
-    score += evaluateGameForPlayer(sim, playerIndex, 'fable') * 0.18;
+function tokenActions(supply) {
+  const available = TASK_TYPES.filter(t => supply[t] > 0);
+  const actions = available.filter(t => supply[t] >= 4)
+    .map(t => ({ type: 'takeSame', payload: { tokenType: t }, tokenTypes: [t, t] }));
+  for (const types of combinations(available, Math.min(3, available.length))) {
+    actions.push({ type: 'takeDifferent', payload: { types }, tokenTypes: types });
   }
-  return score;
+  return actions;
+}
+
+function bestOf(items, score) {
+  let best = null, value = -Infinity;
+  for (const item of items) {
+    const next = score(item);
+    if (next > value) {
+      best = item;
+      value = next;
+    }
+  }
+  return best;
+}
+
+function buyAction(entry, optionIndex) {
+  const { card, source, level } = entry;
+  return { card, source, level, type: 'buyCard', payload: { instanceId: card.instanceId, optionIndex } };
+}
+
+// Haiku commits to one nearby card. It has no reservation actions at all.
+function haikuValue(card, tokens, discounts, supply) {
+  const { gap, excess, shortage } = distance(card, tokens, discounts, supply);
+  return (gap === 0 ? 10 : 0) + 0.55 * card.happiness - gap - excess * 2 - shortage * 2;
+}
+
+// At the hand limit, check the actual discard policy. Reject a pickup
+// that would simply return the same tokens when another move changes the hand.
+function avoidEmptyTurn(game, plan, candidates) {
+  if (totalTokens(plan.player.tokens) !== TOKEN_LIMIT) return bestOf(candidates, x => x.score)?.action;
+  candidates.sort((a,b) => b.score - a.score);
+  for (const { action } of candidates) {
+    if (!action.tokenTypes) return action;
+    const tokens = { ...plan.player.tokens }, supply = { ...game.supply };
+    for (const t of action.tokenTypes) {
+      tokens[t]++;
+      supply[t]--;
+    }
+    for (let n = 0; n < action.tokenTypes.length; n++) {
+      const t = discardChoice(plan, tokens, supply);
+      tokens[t]--;
+      supply[t]++;
+    }
+    if (TOKEN_TYPES.some(t => tokens[t] !== plan.player.tokens[t])) return action;
+  }
+  return candidates[0]?.action;
 }
 
 function chooseHaiku(game, player) {
-  const buys = enumerateBuyActions(game, player, false);
-  if (buys.length) return buys.sort((a, b) => allVisibleCards(game).findIndex((x) => x.card.instanceId === a.card.instanceId) - allVisibleCards(game).findIndex((x) => x.card.instanceId === b.card.instanceId))[0];
-  const available = TASK_TYPES.filter((type) => game.supply[type] > 0);
-  const required = Math.min(3, available.length);
-  if (required > 0) return { type: 'takeDifferent', payload: { types: available.slice(0, required) } };
-  const same = TASK_TYPES.find((type) => game.supply[type] >= 4);
-  if (same) return { type: 'takeSame', payload: { tokenType: same } };
-  return null;
+  const cards = allVisibleCards(game);
+  const discounts = getPermanentCounts(player);
+  const evaluate = (card, tokens) => haikuValue(card, tokens, discounts, game.supply);
+  const affordable = cards.filter(({card}) => (!game.endgameTriggered || card.happiness) && canBuyCard(player, card));
+  if (affordable.length) return buyAction(bestOf(affordable, x => x.card.happiness), 0);
+  const target = bestOf(cards, x => evaluate(x.card, player.tokens));
+  const candidates = tokenActions(game.supply).map(action => {
+    const tokens = { ...player.tokens };
+    for (const t of action.tokenTypes) tokens[t]++;
+    const score = (target ? evaluate(target.card, tokens) : 0) + action.tokenTypes.length * 0.05;
+    return { action, score };
+  });
+  return avoidEmptyTurn(game, { player, cards, discounts, level: 'haiku' }, candidates);
 }
 
-function chooseStrategic(game, playerIndex, level) {
-  const player = game.players[playerIndex];
-  let actions = [];
-  const buys = enumerateBuyActions(game, player, true);
-  if (buys.length) actions.push(...buys);
-
-  const pressure = tokenPressure(player);
-  const reservedCount = reserveSlotsUsed(player);
-  const nearLimit = isNearTokenLimit(player);
-  const reserveActions = enumerateReserveActions(game, player, level !== 'sonnet');
-  const visibleReserveActions = reserveActions.filter((action) => action.type === 'reserveMarket');
-  const shouldConsiderReserve = pressure <= 1 && reservedCount === 0;
-  if (shouldConsiderReserve) {
-    if (level === 'sonnet') {
-      const goodReserve = visibleReserveActions.filter((action) => missingCost(player, action.card) <= 4 && cardValue(player, action.card, action.level, level) >= 18);
-      if (!buys.length && goodReserve.length) actions.push(...goodReserve);
-    } else if (level === 'opus') {
-      const goodReserve = visibleReserveActions.filter((action) => missingCost(player, action.card) <= 5 || opponentThreat(game, playerIndex, action.card) >= 18);
-      if (!buys.length || game.supply.wild > 0) actions.push(...goodReserve);
-    } else if (level === 'fable') {
-      const goodReserve = visibleReserveActions.filter((action) => missingCost(player, action.card) <= 5 || opponentThreat(game, playerIndex, action.card) >= 22);
-      actions.push(...goodReserve);
-      if (!buys.length && reservedCount === 0 && pressure === 0 && game.supply.wild > 0) {
-        actions.push(...reserveActions.filter((action) => action.type === 'reserveBlind' && action.level === 2));
+function makePlan(game, player, level) {
+  const expert = level === 'fable';
+  const tactical = expert || level === 'opus';
+  const discounts = getPermanentCounts(player);
+  const rivals = tactical ? game.players.filter(p => p !== player && p.active !== false &&
+    (!game.endgameTriggered || p.turnsTaken === player.turnsTaken)) : [];
+  const rivalCounts = rivals.map(getPermanentCounts);
+  const lead = Math.max(player.happiness, ...rivals.map(p => p.happiness));
+  const early = Math.max(0, 1 - lead / WINNING_HAPPINESS);
+  // Count scarcity from the public supply, without seat-specific roles.
+  // A colour already in several hands is a poor speculative investment.
+  const crowding = {};
+  for (const t of TASK_TYPES) {
+    const pool = TOKEN_SUPPLY_BY_PLAYERS[game.players.length][t] - player.tokens[t];
+    crowding[t] = game.players.length > 2 && pool > 0 ? Math.max(0, 1 - game.supply[t] / pool) : 0;
+  }
+  const cards = [...allVisibleCards(game), ...ownReservedCards(player)];
+  const demand = Object.fromEntries(TASK_TYPES.map(t => [t, 0]));
+  for (const {card} of cards) {
+    for (const t of TASK_TYPES) {
+      if ((card.cost[t] || 0) > discounts[t] || (card.flexCost?.type === 'abc-total' && 'abc'.includes(t))) {
+        demand[t] += card.level === 2 ? 2 : 1;
       }
     }
   }
-
-  if (isEndgamePlanner(level, player) && !buys.length && reservedCount < RESERVE_LIMIT) {
-    const endgameReserve = visibleReserveActions
-      .filter((action) => action.level === 2 && (action.card.happiness || 0) > 0)
-      .filter((action) => {
-        const distance = missingCost(player, action.card);
-        const threatened = opponentThreat(game, playerIndex, action.card) >= 12;
-        const tokenActionCanReachNextTurn = canTriggerWin(player, action.card) && distance <= 3;
-        if (tokenActionCanReachNextTurn) return nearLimit || threatened;
-        return canTriggerWin(player, action.card) || distance <= (level === 'fable' ? 8 : 6);
-      })
-      .sort((a, b) => endgameCardPriority(player, b.card, level) - endgameCardPriority(player, a.card, level))
-      .slice(0, level === 'fable' ? 3 : 2);
-    actions.push(...endgameReserve);
-    if (!endgameReserve.length && reservedCount === 0 && game.supply.wild > 0 && level === 'fable') {
-      actions.push(...reserveActions.filter((action) => action.type === 'reserveBlind' && action.level === 2));
+  for (const entry of cards) {
+    const {card, source} = entry;
+    const contenders = source === 'market' ? rivals.filter(p => canBuyCard(p, card)) : [];
+    entry.danger = contenders.some(p => p.happiness + card.happiness >= WINNING_HAPPINESS);
+    // Only players who have not acted this round can answer a finish.
+    entry.replies = contenders.filter(p => p.turnsTaken === player.turnsTaken);
+    entry.contested = contenders.length > 0;
+    entry.finishes = card.happiness > 0 && player.happiness + card.happiness >= WINNING_HAPPINESS;
+    entry.engine = card.attribute ? 1.6 + Math.min(2, demand[card.attribute] * 0.22) : 0;
+    if (expert && card.attribute) {
+      // Two of six events reward the unique student-work leader. Entertainment
+      // has no event, but repeated one-point cards can become free.
+      const t = card.attribute;
+      const rivalMax = Math.max(0, ...rivalCounts.map(counts => counts[t]));
+      if (t !== 'e' && discounts[t] <= rivalMax && discounts[t] + 1 >= rivalMax) {
+        entry.engine += t === 'c' ? 2.4 : 1.1;
+      }
+      if (t === 'a' && discounts.a < 3) entry.engine += 1.4;
+    }
+    entry.value = card.happiness * 2.6 + entry.engine * early;
+    // Cheap scoring cards both score now and discount future copies.
+    if (card.level === 1 && card.happiness) {
+      entry.value += early * (discounts[card.attribute] < 3 ? 1.7 : 0.5);
     }
   }
+  return { cards, player, discounts, tactical, expert, demand, level, crowding };
+}
 
-  if (nearLimit && !buys.length && reservedCount < RESERVE_LIMIT) {
-    const pressureReserve = visibleReserveActions.filter((action) => {
-      const distance = missingCost(player, action.card);
-      const value = cardValue(player, action.card, action.level, level);
-      const threat = level === 'opus' || level === 'fable' ? opponentThreat(game, playerIndex, action.card) : 0;
-      return distance <= 6 || value >= 12 || threat >= 12;
+// Evaluate the next purchase from the resources left after this action.
+// Exclude cards above hand capacity until a permanent discount unlocks them.
+function prospects(plan, tokens, discounts, supply, bought = null, held = null) {
+  let first = 0, second = 0;
+  for (const entry of plan.cards) {
+    if (entry === bought) continue;
+    const {gap, turns, shortage, excess} = distance(entry.card, tokens, discounts, supply);
+    if (excess) continue;
+    const secured = entry === held || entry.source === 'reserved';
+    const risk = entry.contested && !secured ? 0.4 : 1;
+    let value = entry.value / (1 + 0.38 * turns + 0.13 * gap + 0.65 * shortage);
+    if (plan.tactical && entry.card.happiness + plan.player.happiness + (bought?.card.happiness || 0) >= WINNING_HAPPINESS) {
+      value += gap === 0 ? 45 : 12 / (1 + gap + shortage);
+    }
+    value *= risk;
+    if (value > first) {
+      second = first;
+      first = value;
+    } else if (value > second) second = value;
+  }
+  return first + second * (plan.expert ? 0.28 : 0.12);
+}
+
+function discardChoice(plan, tokens, supply) {
+  return bestOf(TOKEN_TYPES.filter(t => tokens[t] > 0), t => {
+    const after = { ...tokens, [t]: tokens[t] - 1 };
+    if (plan.level === 'haiku') {
+      // Break a deadlock when each player is hoarding a different colour.
+      const value = Math.max(0, ...plan.cards.map(({card}) =>
+        haikuValue(card, after, plan.discounts, { ...supply, [t]: supply[t] + 1 }) + 10));
+      return value + tokens[t] * 0.15 + (tokens[t] >= 5 ? 2.5 : 0) - (t === 'wild' ? 3 : 0);
+    }
+    return prospects(plan, after, plan.discounts, supply) - (t === 'wild' ? 3 : plan.demand[t] * 0.04);
+  });
+}
+
+// Estimate the final ranking against visible replies. Fewer development
+// cards break a tie. Never inspect an opponent's hand or the upcoming refill.
+function finalRank(plan, bought) {
+  const points = plan.player.happiness + bought.card.happiness;
+  let result = 1;
+  for (const entry of plan.cards) {
+    if (entry === bought) continue;
+    for (const rival of entry.replies) {
+      const lead = points - rival.happiness - entry.card.happiness;
+      if (lead < 0 || (lead === 0 && rival.ownedCards.length < plan.player.ownedCards.length)) return -1;
+      if (lead === 0 && rival.ownedCards.length === plan.player.ownedCards.length) result = 0;
+    }
+  }
+  return result;
+}
+
+function chooseStrategic(game, player, level) {
+  const plan = makePlan(game, player, level);
+  const { cards, discounts, tactical, expert } = plan;
+  const candidates = [];
+  const add = (action, score) => candidates.push({action, score});
+  const load = totalTokens(player.tokens);
+  const canReserve = player.reservedCards.length < RESERVE_LIMIT;
+  const hasWild = game.supply.wild > 0;
+  for (const entry of cards) {
+    const { card, source, danger, contested, finishes } = entry;
+    const options = getPaymentOptions(player, card);
+    options.forEach(({pay}, index) => {
+      const tokens = { ...player.tokens }, supply = { ...game.supply }, next = { ...discounts };
+      for (const t of TOKEN_TYPES) {
+        tokens[t] -= pay[t];
+        supply[t] += pay[t];
+      }
+      if (card.attribute) next[card.attribute]++;
+      const cost = totalTokens(pay);
+      const follow = prospects(plan, tokens, next, supply, entry);
+      let score = entry.value + follow * 0.65 - cost * 0.52 - pay.wild * 0.4;
+      if (load >= 9) score += 2;
+      if (source === 'reserved') score += 0.35;
+      if (contested) score += 0.6 * card.happiness;
+      if (danger) score += 150;
+      if (finishes || (game.endgameTriggered && card.happiness > 0)) {
+        const rank = expert ? finalRank(plan, entry) : 0;
+        score = 1000 + (rank + 1) * 1500 + card.happiness * 200 + Number(danger) * 100 + score * 0.01;
+        // Delay a losing finish only if we can actually remove the threat.
+        if (rank < 0 && !game.endgameTriggered && canReserve) {
+          const threats = cards.filter(x => x.danger && x.replies.length);
+          if (threats.length === 1 && threats[0].card.attribute) score = 90;
+        }
+      } else if (game.endgameTriggered) {
+        score = danger ? 100 : -1;
+      }
+      add(buyAction(entry, index), score);
     });
-    actions.push(...(pressureReserve.length ? pressureReserve : visibleReserveActions));
+    if (game.endgameTriggered && !danger) continue;
+    if (!canReserve || source !== 'market' || !card.attribute || options.length) continue;
+    if (!danger && (!hasWild || (!load && !player.ownedCards.length))) continue;
+    const tokens = { ...player.tokens, wild: player.tokens.wild + Number(hasWild) };
+    const {gap, excess} = distance(card, player.tokens, discounts, game.supply);
+    let score = prospects(plan, tokens, discounts, game.supply, null, entry) * 0.65;
+    if (expert && !excess) score += card.happiness * 0.12 / (1 + gap * 0.3);
+    score += 0.45 - player.reservedCards.length * 0.65 + (load >= 9 ? 1.1 : 0);
+    if (contested) score += card.happiness * (expert ? 0.95 : 0.55);
+    if (tactical && finishes && gap > 3 && !excess && !player.reservedCards.length) score += 2;
+    if (danger) score += 130;
+    add({ type: 'reserveMarket', level: card.level, card, payload: {level: card.level, instanceId: card.instanceId} }, score);
   }
-
-  const tokenActions = enumerateTokenActions(game, player, level);
-  let forceEndgameTokenPlan = false;
-  if (!buys.length && !nearLimit) {
-    const fastestWinPlan = findFastestLevelTwoWinPlan(game, player, playerIndex, level, tokenActions);
-    if (fastestWinPlan?.actions.length) {
-      // A one-token-action path to a level-2 lethal card is the shortest possible non-buy route.
-      // Force the candidate set to those actions so opus/fable do not waste the decisive round.
-      actions = fastestWinPlan.actions;
-      forceEndgameTokenPlan = true;
+  for (const action of tokenActions(game.supply)) {
+    const tokens = { ...player.tokens }, supply = { ...game.supply };
+    for (const t of action.tokenTypes) {
+      tokens[t]++;
+      supply[t]--;
     }
+    const overflow = Math.max(0, load + action.tokenTypes.length - TOKEN_LIMIT);
+    let score = prospects(plan, tokens, discounts, supply) * 0.65;
+    score += (action.tokenTypes.length - overflow) * 0.45 - overflow * 0.18;
+    for (const t of action.tokenTypes) {
+      score += Math.min(0.16, plan.demand[t] * 0.02) / tokens[t];
+      // Prefer a less crowded alternative for filler tokens. Keep pursuing
+      // a concrete payoff when the pick unlocks a purchase.
+      if (tokens[t] >= 2 && player.happiness === 0) score -= plan.crowding[t] * 0.85;
+    }
+    add(action, score);
   }
-
-  if (pressure >= 2 && buys.length) {
-    actions = buys;
-  } else if (!forceEndgameTokenPlan) {
-    actions.push(...tokenActions);
-  }
-  actions = actions.filter(Boolean);
-  if (!actions.length) return null;
-  return actions
-    .map((action) => ({ action, score: scoreAction(game, playerIndex, action, level) }))
-    .sort((a, b) => b.score - a.score || actionPriority(a.action.type) - actionPriority(b.action.type))[0].action;
+  return avoidEmptyTurn(game, plan, candidates);
 }
 
 export function chooseAIAction(game, playerIndex = game.currentPlayerIndex) {
@@ -592,12 +415,13 @@ export function chooseAIAction(game, playerIndex = game.currentPlayerIndex) {
 
   if (game.phase === 'discard_tokens') {
     if (game.pendingDiscardPlayerIndex !== playerIndex) return null;
-    return enumerateDiscardActions(game, player)[0] || null;
+    const tokenType = discardChoice(makePlan(game, player, level), player.tokens, game.supply);
+    return tokenType ? { type: 'discardToken', payload: { tokenType } } : null;
   }
   if (game.phase !== 'player_action' || game.currentPlayerIndex !== playerIndex) return null;
 
   if (level === 'haiku') return chooseHaiku(game, player);
-  return chooseStrategic(game, playerIndex, level);
+  return chooseStrategic(game, player, level);
 }
 
 export function applyAIAction(game, action, rng = Math.random) {

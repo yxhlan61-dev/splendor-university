@@ -239,4 +239,99 @@ testOpusAndFableReserveDistantLevelTwoLethalPlan();
 testAIApplyBuyUsesProvidedRandomForOpportunityDraw();
 testAIDiscardReturnsToLimit();
 
+
+
+function scenario(level, market, happiness = 0) {
+  const game = deterministicGame();
+  hydrateAIPlayers(game, [{ index: 0, aiLevel: level }]);
+  game.players[0].happiness = happiness;
+  game.market.level1 = market.filter(card => card.level === 1);
+  game.market.level2 = market.filter(card => card.level === 2);
+  return game;
+}
+
+const study = { instanceId: 'study', level: 2, attribute: 'a', cost: { a: 7 }, happiness: 5 };
+const cheap = { instanceId: 'cheap', level: 1, attribute: 'd', cost: { d: 1 }, happiness: 0 };
+
+for (const level of ['opus', 'fable']) {
+  const block = scenario(level, [study, cheap]);
+  block.players[0].tokens.d = 1;
+  block.players[1].happiness = 10;
+  block.players[1].tokens.a = 5;
+  block.players[1].ownedCards = [{attribute:'a'}, {attribute:'a'}];
+  block.supply.a = 0;
+  const action = chooseAIAction(block);
+  assert.equal(action.type, 'reserveMarket');
+  assert.equal(action.payload.instanceId, 'study');
+
+  const race = scenario(level, [cheap], 10);
+  race.players[0].reservedCards.push(study);
+  race.players[0].tokens.d = 1;
+  race.players[0].tokens.a = 3;
+  race.players[0].ownedCards = [{attribute:'a'}, {attribute:'a'}, {attribute:'a'}];
+  race.supply.a = 2;
+  const move = chooseAIAction(race);
+  assert.equal(move.type, 'takeDifferent');
+  assert(move.payload.types.includes('a'));
+  assert.deepEqual(race.players[0].tokens, {a:3,b:0,c:0,d:1,e:0,wild:0});
+}
+
+// A four-point reply would tie at 16 and win on fewer cards. Take the
+// shared four-point card instead to remove the opponent's only reply.
+{
+  const shared = { ...study, instanceId: 'shared', happiness: 4, cost: { b: 3 } };
+  const game = scenario('fable', [study, shared], 11);
+  game.players[0].tokens.a = 5;
+  game.players[0].tokens.b = 2;
+  game.players[0].tokens.wild = 2;
+  game.players[0].ownedCards = [{attribute: 'a'}];
+  game.players[1].tokens.b = 3;
+  game.players[1].happiness = 12;
+  assert.equal(chooseAIAction(game).payload.instanceId, 'shared');
+}
+
+{
+  const game = scenario('haiku', [{ ...cheap, cost: { e: 3 }, happiness: 1 }]);
+  game.players[0].tokens = {a:3,b:3,c:3,d:0,e:1,wild:0};
+  const action = chooseAIAction(game);
+  assert.equal(action.type, 'takeSame');
+  assert.equal(action.payload.tokenType, 'e');
+  applyAIAction(game, action);
+  runAIActions(game, { maxActions: 2 });
+  assert.equal(game.players[0].tokens.e, 3);
+  assert.equal(game.players[0].reservedCards.length, 0);
+}
+
+for (const level of ['haiku','sonnet','opus','fable']) {
+  const game = scenario(level, [cheap], 14);
+  game.players[1].happiness = 15;
+  game.players[1].turnsTaken = 1;
+  game.endgameTriggered = true;
+  game.players[0].tokens.d = 1;
+  assert.notEqual(chooseAIAction(game).type, 'buyCard', 'skip a pointless final purchase');
+}
+
+// When the last study token does not unlock anything, pursue a small
+// scoring card. An immediate finish must still override scarcity.
+for (const level of ['sonnet', 'opus', 'fable']) {
+  const game = deterministicGame(4);
+  hydrateAIPlayers(game, [{ index: 0, aiLevel: level }]);
+  game.market.level1 = [
+    { instanceId: 'class', level: 1, attribute: 'a', cost: { a: 3 }, happiness: 0 },
+    { instanceId: 'fun', level: 1, attribute: 'e', cost: { e: 3 }, happiness: 1 },
+  ];
+  game.market.level2 = [study];
+  for (const rival of game.players.slice(1)) rival.tokens.a = 2;
+  const player = game.players[0];
+  player.tokens.a = 1;
+  game.supply.a = 1;
+  const move = chooseAIAction(game);
+  assert(move.tokenTypes.includes('e'));
+  assert(!move.tokenTypes.includes('a'));
+
+  player.happiness = 10;
+  player.ownedCards = Array.from({ length: 5 }, () => ({ attribute: 'a' }));
+  assert(chooseAIAction(game).tokenTypes.includes('a'));
+}
+
 console.log('All AI tests passed.');
