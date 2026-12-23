@@ -19,7 +19,10 @@ let game = null;
 let selectedDifferent = new Set();
 let selectedSame = null;
 let lastError = '';
-let opportunityAnimation = null;
+const OPPORTUNITY_DISPLAY_MS = 5000;
+const opportunityQueue = [];
+const localDraws = new Set();
+let activeOpportunity = null;
 let gameOverDismissed = false;
 let rulesOpen = false;
 let cardCatalogOpen = false;
@@ -87,11 +90,7 @@ function advanceLocalAIQueue() {
   try {
     const results = runAIActions(game, {
       maxActions: 1,
-      onAction: ({ result }) => {
-        const draw = result?.opportunity;
-        const message = draw?.result?.message || '';
-        if (draw?.card && message) showOpportunityAnimation(draw.card, message);
-      },
+      onAction: ({ result }) => showPurchaseOpportunity(result),
     });
     if (results.length) {
       selectedDifferent.clear();
@@ -244,7 +243,7 @@ function loadOnlineSession() {
   try {
     const saved = JSON.parse(raw);
     if (!saved?.roomId || !saved?.clientToken) return null;
-    return { ...saved, room: null, connected: false, eventSource: null, pollTimer: null, exitTimer: null, lastFlashId: null, lastNoticeId: null };
+    return { ...saved, room: null, connected: false, eventSource: null, pollTimer: null, exitTimer: null, seenFlashIds: new Set(Array.isArray(saved.seenFlashIds) ? saved.seenFlashIds : []), lastNoticeId: null };
   } catch {
     return null;
   }
@@ -252,10 +251,11 @@ function loadOnlineSession() {
 
 function saveOnlineSession() {
   if (!online?.roomId || !online?.clientToken) return;
-  localStorage.setItem('universitySplendorOnlineSession', JSON.stringify({ roomId: online.roomId, clientToken: online.clientToken }));
+  localStorage.setItem('universitySplendorOnlineSession', JSON.stringify({ roomId: online.roomId, clientToken: online.clientToken, seenFlashIds: [...online.seenFlashIds] }));
 }
 
 function clearOnlineSession() {
+  clearOpportunityAnimations();
   const roomId = online?.roomId;
   online?.eventSource?.close?.();
   if (online?.pollTimer) clearInterval(online.pollTimer);
@@ -302,7 +302,7 @@ function scheduleOnlineAutoExit(message, delay = 2200) {
 }
 
 function applyOnlineRoom(room, { realtime = true } = {}) {
-  if (!online) return;
+  if (!online || room.id !== online.roomId) return;
   online.room = room;
   if (realtime) {
     online.connected = true;
@@ -316,9 +316,12 @@ function applyOnlineRoom(room, { realtime = true } = {}) {
     const message = room.flash?.message || room.notices?.[0]?.message || '\u623f\u95f4\u5df2\u7ed3\u675f\uff0c\u5373\u5c06\u8fd4\u56de\u5927\u5385\u3002';
     scheduleOnlineAutoExit(message, 2600);
   }
-  if (room.flash?.type === 'opportunity' && room.flash.id !== online.lastFlashId) {
-    online.lastFlashId = room.flash.id;
-    if (room.flash.card && room.flash.message) showOpportunityAnimation(room.flash.card, room.flash.message);
+  if (!game) clearOpportunityAnimations();
+  const flash = room.flash;
+  // REST, SSE and polling can deliver the same draw, even out of order.
+  // Two separate draws of the same card have different event IDs.
+  if (game && flash?.type === 'opportunity') {
+    showOpportunityAnimation(flash.id, flash.card, flash.message);
   }
 }
 
@@ -426,7 +429,7 @@ async function createOnlineRoom(event) {
         firstMode: form.get('firstMode'),
       }),
     });
-    online = { roomId: data.room.id, clientToken: data.clientToken, room: data.room, connected: true, eventSource: null, pollTimer: null, exitTimer: null, lastFlashId: null, lastNoticeId: null };
+    online = { roomId: data.room.id, clientToken: data.clientToken, room: data.room, connected: true, eventSource: null, pollTimer: null, exitTimer: null, seenFlashIds: new Set(), lastNoticeId: null };
     game = data.room.game || null;
     saveOnlineSession();
     connectRoomEvents();
@@ -455,7 +458,9 @@ async function joinOnlineRoom(roomId, playerName = '') {
       method: 'POST',
       body: JSON.stringify({ playerName: name, clientToken }),
     });
-    online = { roomId: data.room.id, clientToken: data.clientToken, room: data.room, connected: true, eventSource: null, pollTimer: null, exitTimer: null, lastFlashId: null, lastNoticeId: null };
+    online = { roomId: data.room.id, clientToken: data.clientToken, room: data.room, connected: true, eventSource: null, pollTimer: null, exitTimer: null, seenFlashIds: new Set(), lastNoticeId: null };
+    // A join snapshot contains the previous draw. The initial SSE echo is not a new draw.
+    if (data.room.flash?.type === 'opportunity') online.seenFlashIds.add(data.room.flash.id);
     game = data.room.game || null;
     saveOnlineSession();
     connectRoomEvents();
@@ -625,7 +630,7 @@ function startGame(event) {
   const firstPlayerIndex = firstMode === 'random' ? Math.floor(Math.random() * playerCount) : Number(form.get('firstPlayerIndex'));
   game = hydrateAIPlayers(createGame({ playerCount, playerNames: names, firstPlayerIndex }), aiSeats);
   game.firstMode = firstMode;
-  opportunityAnimation = null;
+  clearOpportunityAnimations();
   gameOverDismissed = false;
   rulesOpen = false;
   cardCatalogOpen = false;
@@ -645,7 +650,7 @@ function resetGame() {
   localStorage.setItem(LOCAL_SETUP_KEY, JSON.stringify(localSetupDraft));
   stopLocalAIQueue();
   game = null;
-  opportunityAnimation = null;
+  clearOpportunityAnimations();
   gameOverDismissed = false;
   rulesOpen = false;
   cardCatalogOpen = false;
@@ -679,7 +684,6 @@ function render() {
     ${renderRulesModal()}
     ${renderCardCatalogModal()}
     ${renderGameOver()}
-    ${renderOpportunityAnimation()}
     <header class="hero">
       <div>
         <h1>璀璨宝石之大学模拟器</h1>
@@ -927,7 +931,7 @@ function bindSetupEvents(saved) {
     form.addEventListener('submit', startGame);
     document.querySelector('#continueBtn')?.addEventListener('click', () => {
       game = saved;
-      opportunityAnimation = null;
+      clearOpportunityAnimations();
       gameOverDismissed = false;
       render();
     });
@@ -1050,36 +1054,58 @@ function renderChatPanel() {
 }
 
 
-function showOpportunityAnimation(card, message) {
-  const id = Date.now();
-  opportunityAnimation = {
-    id,
-    name: card.name,
-    attribute: card.attribute,
-    message: message.replace(/^机遇「[^」]+」：/, '').replace(/。$/, ''),
-  };
-  window.setTimeout(() => {
-    if (opportunityAnimation?.id === id) {
-      opportunityAnimation = null;
-      render();
-    }
-  }, 2800);
+function showPurchaseOpportunity(purchase) {
+  const draw = purchase?.opportunity;
+  // Development cards are bought once. Opportunity cards are drawn with replacement.
+  if (draw) showOpportunityAnimation(purchase.card.instanceId, draw.card, draw.result?.message);
 }
 
-function renderOpportunityAnimation() {
-  if (!opportunityAnimation) return '';
-  const attr = opportunityAnimation.attribute;
-  const attrName = TASK_INFO[attr]?.name || '无属性';
-  return `
-    <div class="opportunity-overlay" aria-live="polite">
-      <article class="opportunity-card attr-${attr || 'none'}">
-        <p class="opportunity-kicker">机遇卡</p>
-        <h2>${escapeHtml(opportunityAnimation.name)}</h2>
-        <p class="opportunity-attr">${attributeBadge(attr, attrName)}</p>
-        <p class="opportunity-message">${escapeHtml(opportunityAnimation.message)}</p>
-      </article>
-    </div>
-  `;
+function showOpportunityAnimation(id, card, message) {
+  const seen = isOnline() ? online.seenFlashIds : localDraws;
+  if (!id || !card || !message || seen.has(id)) return;
+  seen.add(id);
+  if (isOnline()) saveOnlineSession();
+  opportunityQueue.push({ card, message });
+  displayNextOpportunity();
+}
+
+function clearOpportunityAnimations() {
+  localDraws.clear();
+  opportunityQueue.length = 0;
+  if (!activeOpportunity) return;
+  clearTimeout(activeOpportunity.timer);
+  activeOpportunity.overlay.remove();
+  activeOpportunity = null;
+}
+
+// Keep the overlay outside #app so a board refresh cannot restart its animation.
+function displayNextOpportunity() {
+  if (activeOpportunity || !opportunityQueue.length) return;
+  const { card, message } = opportunityQueue.shift();
+  const attr = TASK_TYPES.includes(card.attribute) ? card.attribute : null;
+  const text = message.replace(/^机遇「[^」]+」：/, '').replace(/。$/, '');
+  const overlay = document.createElement('div');
+  overlay.className = 'opportunity-overlay';
+  overlay.setAttribute('role', 'status');
+  overlay.style.setProperty('--opportunity-duration', OPPORTUNITY_DISPLAY_MS + 'ms');
+  overlay.innerHTML = `
+    <article class="opportunity-card attr-${attr || 'none'}">
+      <button type="button" class="opportunity-close" aria-label="关闭机遇卡">×</button>
+      <p class="opportunity-kicker">机遇卡</p>
+      <h2>${escapeHtml(card.name)}</h2>
+      <p class="opportunity-attr">${attributeBadge(attr, TASK_INFO[attr]?.name || '无属性')}</p>
+      <p class="opportunity-message">${escapeHtml(text)}</p>
+    </article>`;
+  const dismiss = () => {
+    if (activeOpportunity?.overlay !== overlay) return;
+    clearTimeout(activeOpportunity.timer);
+    overlay.remove();
+    activeOpportunity = null;
+    displayNextOpportunity();
+  };
+  overlay.querySelector('button').addEventListener('click', dismiss);
+  document.body.append(overlay);
+  activeOpportunity = { overlay, timer: window.setTimeout(dismiss, OPPORTUNITY_DISPLAY_MS) };
 }
 
 function renderPlayers() {
@@ -1554,12 +1580,7 @@ function bindEvents() {
     { type: 'reserveBlind', payload: { level: Number(btn.dataset.blindReserve) } },
   )));
   document.querySelectorAll('[data-buy]').forEach((btn) => btn.addEventListener('click', () => runAction(
-    () => {
-      const purchase = buyCard(game, btn.dataset.buy, 0);
-      const draw = purchase?.opportunity;
-      const message = draw?.result?.message || '';
-      if (draw?.card && message) showOpportunityAnimation(draw.card, message);
-    },
+    () => showPurchaseOpportunity(buyCard(game, btn.dataset.buy, 0)),
     { type: 'buyCard', payload: { instanceId: btn.dataset.buy, optionIndex: 0 } },
   )));
   document.querySelectorAll('[data-discard]').forEach((btn) => btn.addEventListener('click', () => runAction(

@@ -163,8 +163,8 @@ button.action-token.selected {
 .reserved-cards { min-height: 42px; max-height: 205px; overflow: auto; }
 .reserved-cards.cards { grid-template-columns: 1fr; }
 .log-panel { margin: 0; }
-.log-panel ol { margin: 0; padding-left: 18px; max-height: 185px; overflow: auto; }
-.log-panel li { margin: 3px 0; line-height: 1.25; }
+.log-panel ol { margin: 0; padding-inline: 3em .5em; max-height: 185px; overflow: auto; font-variant-numeric: tabular-nums; }
+.log-panel li { margin: 3px 0; line-height: 1.35; overflow-wrap: anywhere; }
 .toast { padding: 8px 10px; border-radius: 10px; margin: 6px 0; }
 .toast.error { background: #fee2e2; color: #991b1b; }
 .game-over-overlay {
@@ -281,7 +281,7 @@ button.action-token.selected {
   place-items: center;
   pointer-events: none;
   background: radial-gradient(circle, rgba(15,23,42,0.20), rgba(15,23,42,0));
-  animation: opportunityVeil 2.8s ease both;
+  animation: opportunityVeil var(--opportunity-duration) ease both;
 }
 .opportunity-choice-overlay {
   pointer-events: auto;
@@ -289,9 +289,27 @@ button.action-token.selected {
   animation: opportunityChoiceVeil .35s ease-out both;
 }
 
+.opportunity-overlay { z-index: 70; }
+.opportunity-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(15,23,42,.06);
+  color: #334155;
+  font-size: 22px;
+  line-height: 1;
+}
 .opportunity-card {
+  position: relative;
+  pointer-events: auto;
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   width: min(560px, calc(100vw - 40px));
-  min-height: 250px;
+  min-height: min(250px, calc(100dvh - 24px));
   border-radius: 22px;
   border: 2px solid var(--card-border, #cbd5e1);
   background: var(--card-bg, #fff);
@@ -301,11 +319,11 @@ button.action-token.selected {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 12px;
-  animation: opportunityPop 2.8s cubic-bezier(.18,.89,.32,1.28) both;
+  animation: opportunityPop var(--opportunity-duration) cubic-bezier(.18,.89,.32,1.28) both;
 }
-.opportunity-card h2 { margin: 0; font-size: 34px; line-height: 1.05; }
+.opportunity-card h2 { max-width: 100%; margin: 0; font-size: 34px; line-height: 1.05; }
 .opportunity-kicker {
   margin: 0;
   letter-spacing: 0.42em;
@@ -315,8 +333,9 @@ button.action-token.selected {
 }
 .opportunity-attr { margin: 0; }
 .opportunity-message {
+  max-width: 100%;
   margin: 0;
-  font-size: 28px;
+  font-size: clamp(20px, 5vw, 28px);
   line-height: 1.25;
   font-weight: 900;
   color: #0f172a;
@@ -375,14 +394,14 @@ button.action-token.selected {
 }
 @keyframes opportunityPop {
   0% { opacity: 0; transform: translateY(34px) scale(.72) rotateX(18deg); filter: blur(5px); }
-  14% { opacity: 1; transform: translateY(0) scale(1.06) rotateX(0); filter: blur(0); }
-  24% { transform: scale(1); }
-  78% { opacity: 1; transform: scale(1); filter: blur(0); }
+  7% { opacity: 1; transform: translateY(0) scale(1.06) rotateX(0); filter: blur(0); }
+  12% { transform: scale(1); }
+  94% { opacity: 1; transform: scale(1); filter: blur(0); }
   100% { opacity: 0; transform: translateY(-22px) scale(.94); filter: blur(3px); }
 }
 @keyframes opportunityVeil {
   0%, 100% { opacity: 0; }
-  12%, 82% { opacity: 1; }
+  6%, 94% { opacity: 1; }
 }
 
 

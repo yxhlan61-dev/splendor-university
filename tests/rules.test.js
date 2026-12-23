@@ -144,6 +144,37 @@ function testOpportunity() {
   assert.equal(tie.winnerIndex, null);
 }
 
+function testEachOpportunityResolvesOncePerPurchase() {
+  const pool = deterministicGame(2).decks.opportunity;
+  for (const [index, card] of pool.entries()) {
+    const game = deterministicGame(2);
+    const type = card.attribute || 'wild';
+    const reward = card.attribute ? 2 : 1;
+    if (card.attribute) giveCard(game.players[0], type, 1);
+    const winner = card.attribute ? game.players[0] : game.players[1];
+    const initialSupply = game.supply[type];
+    // Trigger the same pool entry twice via two distinct purchases.
+    for (let i = 0; i < 2; i++) {
+      const scoring = { instanceId: 'score_' + i, name: '单机游戏', level: 1, attribute: 'e', cost: { e: 3 }, happiness: 1 };
+      const player = game.players[game.currentPlayerIndex];
+      game.market.level1[0] = scoring;
+      player.tokens.e = 3;
+      game.supply.e -= 3;
+      let draws = 0;
+      const purchase = buyCard(game, scoring.instanceId, 0, () => {
+        draws++;
+        return (index + 0.5) / pool.length;
+      });
+      assert.equal(draws, 1);
+      assert.equal(purchase.opportunity.card.instanceId, card.instanceId);
+      assert.equal(winner.tokens[type], reward * (i + 1));
+      assert.equal(game.supply[type], initialSupply - reward * (i + 1));
+      assert.equal(game.log.filter(line => line.includes('机遇「' + card.name + '」')).length, i + 1);
+      if (i === 0) takeDifferent(game, ['a', 'b', 'c', 'd'].filter(t => t !== type).slice(0, 3));
+    }
+  }
+}
+
 function testOpportunityDrawWithReplacement() {
   const game = deterministicGame(2);
   const player = game.players[0];
@@ -250,6 +281,7 @@ testReserve();
 testFixedPurchaseDiscount();
 testFlexibleCosts();
 testOpportunity();
+testEachOpportunityResolvesOncePerPurchase();
 testOpportunityDrawWithReplacement();
 testPovertyGrantOpportunity();
 testOpportunityRewardForOtherPlayerCanRequireDiscard();
