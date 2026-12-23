@@ -12,7 +12,7 @@ import {
   takeSame,
   totalTokens,
 } from './game.js';
-import { AI_LEVEL_ORDER, AI_LEVELS, hydrateAIPlayers, isAIPlayer, makeAIPlayerName, runAIActions } from './ai.js';
+import { AI_ACTION_DELAY_MS, AI_LEVEL_ORDER, AI_LEVELS, hydrateAIPlayers, isAIPlayer, makeAIPlayerName, runAIActions } from './ai.js';
 import { GAME_VERSION, LEVEL1_TEMPLATES, LEVEL2_TEMPLATES, MARKET_SIZE, OPPORTUNITY_TEMPLATES, RESERVE_LIMIT, TASK_INFO, TASK_TYPES, TOKEN_LIMIT, TOKEN_TYPES } from './data.js';
 
 let game = null;
@@ -29,6 +29,8 @@ let roomsLoading = false;
 let joiningRoomId = null;
 let online = loadOnlineSession();
 
+const LOCAL_SETUP_KEY = 'universitySplendorLocalSetup';
+let localSetupDraft = null;
 let onlineLobbyDraft = loadOnlineLobbyDraft();
 let localAIAdvanceTimer = null;
 let localAIAdvancing = false;
@@ -70,13 +72,13 @@ function stopLocalAIQueue() {
   localAIAdvancing = false;
 }
 
-function scheduleLocalAIQueue(delay = 5000) {
+function scheduleLocalAIQueue() {
   if (!game || isOnline() || localAIAdvancing || localAIAdvanceTimer) return;
   if (!isCurrentTurnAI() || game.phase === 'game_over') return;
   localAIAdvanceTimer = setTimeout(() => {
     localAIAdvanceTimer = null;
     advanceLocalAIQueue();
-  }, delay);
+  }, AI_ACTION_DELAY_MS);
 }
 
 function advanceLocalAIQueue() {
@@ -130,6 +132,30 @@ function load() {
   }
 }
 
+// Store only setup choices. Legacy saves only recorded the actual starting seat.
+function setupFromGame(saved) {
+  const fields = {
+    playerCount: String(saved.players.length),
+    firstMode: saved.firstMode === 'random' ? 'random' : 'manual',
+    firstPlayerIndex: String(saved.firstPlayerIndex),
+  };
+  saved.players.forEach((player, i) => {
+    fields[`seat${i + 1}Type`] = isAIPlayer(player) ? 'ai' : 'human';
+    if (isAIPlayer(player)) fields[`seat${i + 1}AI`] = player.aiLevel;
+    else fields[`p${i + 1}`] = player.name;
+  });
+  return fields;
+}
+
+function loadLocalSetup(saved) {
+  if (saved?.players?.length) return setupFromGame(saved);
+  try {
+    return JSON.parse(localStorage.getItem(LOCAL_SETUP_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
 function defaultOnlineLobbyDraft() {
   return {
     roomName: '\u6211\u7684\u623f\u95f4',
@@ -172,6 +198,8 @@ function updateOnlineLobbyDraftFromForm(form) {
 }
 
 function captureTransientInputs() {
+  const setup = document.querySelector('#setupForm');
+  if (setup && !game) localSetupDraft = Object.fromEntries(new FormData(setup));
   updateOnlineLobbyDraftFromForm(document.querySelector('#createRoomForm'));
   const chatInput = document.querySelector('#chatForm [name="message"]');
   if (!chatInput || !online?.roomId) return;
@@ -596,6 +624,7 @@ function startGame(event) {
   const firstMode = form.get('firstMode');
   const firstPlayerIndex = firstMode === 'random' ? Math.floor(Math.random() * playerCount) : Number(form.get('firstPlayerIndex'));
   game = hydrateAIPlayers(createGame({ playerCount, playerNames: names, firstPlayerIndex }), aiSeats);
+  game.firstMode = firstMode;
   opportunityAnimation = null;
   gameOverDismissed = false;
   rulesOpen = false;
@@ -611,7 +640,9 @@ function resetGame() {
     leaveOnlineRoom();
     return;
   }
-  if (!confirm('确定要重新开始并清除当前进度吗？')) return;
+  if (!confirm('确定要重新开始吗？将保留本局设置，并清除对局进度。')) return;
+  localSetupDraft = setupFromGame(game);
+  localStorage.setItem(LOCAL_SETUP_KEY, JSON.stringify(localSetupDraft));
   stopLocalAIQueue();
   game = null;
   opportunityAnimation = null;
@@ -871,10 +902,21 @@ function bindSetupEvents(saved) {
   const playerCount = document.querySelector('#playerCount');
   const firstMode = document.querySelector('#firstMode');
   if (playerCount && firstMode) {
+    const draft = localSetupDraft ?? loadLocalSetup(saved);
+    const form = document.querySelector('#setupForm');
+    const firstPlayer = document.querySelector('#firstPlayerIndex');
+    if (['2', '3', '4'].includes(draft.playerCount)) playerCount.value = draft.playerCount;
+    firstMode.value = draft.firstMode === 'random' ? 'random' : 'manual';
     const updateFields = () => {
+      const fields = { ...draft, ...Object.fromEntries(new FormData(form)) };
       const count = Number(playerCount.value);
       document.querySelector('#nameFields').innerHTML = renderLocalSeatFields(count);
-      document.querySelector('#firstPlayerIndex').innerHTML = Array.from({ length: count }, (_, i) => `<option value="${i}">座位 ${i + 1}</option>`).join('');
+      firstPlayer.innerHTML = Array.from({ length: count }, (_, i) => `<option value="${i}">座位 ${i + 1}</option>`).join('');
+      for (const field of form.querySelectorAll('#nameFields input, #nameFields select, #firstPlayerIndex')) {
+        const value = fields[field.name];
+        if (typeof value !== 'string') continue;
+        if (!field.options || Array.from(field.options).some(option => option.value === value)) field.value = value;
+      }
       bindSeatTypeControls();
     };
     const updateFirst = () => {
@@ -882,7 +924,7 @@ function bindSetupEvents(saved) {
     };
     playerCount.addEventListener('change', updateFields);
     firstMode.addEventListener('change', updateFirst);
-    document.querySelector('#setupForm')?.addEventListener('submit', startGame);
+    form.addEventListener('submit', startGame);
     document.querySelector('#continueBtn')?.addEventListener('click', () => {
       game = saved;
       opportunityAnimation = null;
@@ -1069,7 +1111,7 @@ function renderPhaseControls() {
     return `
       <section class="panel action-panel">
         <h2>\u7535\u8111\u73a9\u5bb6\u6b63\u5728\u601d\u8003</h2>
-        <p>${escapeHtml(current.name)}（${AI_LEVELS[current.aiLevel]?.label || '电脑玩家'}）将在约 5 秒后自动行动。</p>
+        <p>${escapeHtml(current.name)}（${AI_LEVELS[current.aiLevel]?.label || '电脑玩家'}）将在约 ${AI_ACTION_DELAY_MS / 1000} 秒后自动行动。</p>
       </section>
     `;
   }

@@ -12,6 +12,8 @@
 } from './game.js';
 import { TOKEN_SUPPLY_BY_PLAYERS, RESERVE_LIMIT, TASK_TYPES, TOKEN_LIMIT, TOKEN_TYPES, WINNING_HAPPINESS } from './data.js';
 
+export const AI_ACTION_DELAY_MS = 2000;
+
 export const AI_LEVELS = {
   haiku: {
     id: 'haiku',

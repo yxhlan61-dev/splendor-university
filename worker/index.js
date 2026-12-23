@@ -10,7 +10,7 @@ import {
   takeDifferent,
   takeSame,
 } from '../src/game.js';
-import { AI_LEVELS, hydrateAIPlayers, runAIActions } from '../src/ai.js';
+import { AI_ACTION_DELAY_MS, AI_LEVELS, hydrateAIPlayers, runAIActions } from '../src/ai.js';
 
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
 const WAITING_DISCONNECTED_TTL_MS = 10 * 60 * 1000;
@@ -389,7 +389,7 @@ export class GameLobby {
     return Number.isInteger(index) && game.players?.[index]?.active !== false && game.players?.[index]?.isAI;
   }
 
-  scheduleRoomAI(room, delay = 5000) {
+  scheduleRoomAI(room) {
     if (!room?.id || !this.isRoomAITurn(room) || this.aiTimers.has(room.id)) return;
     const timer = setTimeout(async () => {
       this.aiTimers.delete(room.id);
@@ -400,8 +400,8 @@ export class GameLobby {
       touch(liveRoom);
       await this.save();
       this.broadcast(liveRoom);
-      if (liveRoom.status === 'playing' && this.isRoomAITurn(liveRoom)) this.scheduleRoomAI(liveRoom, 5000);
-    }, delay);
+      if (liveRoom.status === 'playing' && this.isRoomAITurn(liveRoom)) this.scheduleRoomAI(liveRoom);
+    }, AI_ACTION_DELAY_MS);
     this.aiTimers.set(room.id, timer);
   }
   ensureRoom(id) {

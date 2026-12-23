@@ -14,7 +14,7 @@ import {
   takeDifferent,
   takeSame,
 } from './src/game.js';
-import { AI_LEVELS, hydrateAIPlayers, runAIActions } from './src/ai.js';
+import { AI_ACTION_DELAY_MS, AI_LEVELS, hydrateAIPlayers, runAIActions } from './src/ai.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5500);
@@ -131,7 +131,7 @@ function isRoomAITurn(room) {
   return Number.isInteger(index) && game.players?.[index]?.active !== false && game.players?.[index]?.isAI;
 }
 
-function scheduleRoomAI(room, delay = 5000) {
+function scheduleRoomAI(room) {
   if (!room?.id || !isRoomAITurn(room) || aiTimers.has(room.id)) return;
   const timer = setTimeout(() => {
     aiTimers.delete(room.id);
@@ -141,8 +141,8 @@ function scheduleRoomAI(room, delay = 5000) {
     if (liveRoom.game?.phase === 'game_over') liveRoom.status = 'game_over';
     touch(liveRoom);
     broadcast(liveRoom);
-    if (liveRoom.status === 'playing' && isRoomAITurn(liveRoom)) scheduleRoomAI(liveRoom, 5000);
-  }, delay);
+    if (liveRoom.status === 'playing' && isRoomAITurn(liveRoom)) scheduleRoomAI(liveRoom);
+  }, AI_ACTION_DELAY_MS);
   aiTimers.set(room.id, timer);
 }
 
